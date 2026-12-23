@@ -6,6 +6,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
@@ -655,6 +656,179 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     return;
   }
 
+  const resolveMcpfsBin = async (): Promise<string | undefined> => {
+    const explicit = env(piMcpConfig.MCPFS_BIN_ENV);
+    const candidate =
+      explicit ??
+      NodePath.join(NodeOS.homedir(), "src", "mcpfs", "target", "release", "mcpfs-fusefs");
+    const ok = await NodeFSP.access(candidate, NodeFSP.constants.X_OK).then(
+      () => true,
+      () => false,
+    );
+    return ok ? candidate : undefined;
+  };
+
+  const buildInstructions = (mcpfsMountDir?: string) => {
+    const orchestration = pi.getActiveTools().includes("subagent")
+      ? piMcpConfig.ORCHESTRATION_INSTRUCTIONS
+      : piMcpConfig.DELEGATE_ONLY_INSTRUCTIONS;
+    const mcpfsHint =
+      mcpfsMountDir === undefined
+        ? ""
+        : `\n\n## T3 Code MCP (mcpfs)\nT3 Code MCP tools are mounted via mcpfs at \`${mcpfsMountDir}\` (no MCP tool schemas are preloaded).\n- Search: \`${mcpfsMountDir}/search --tools "<query>"\`\n- Call: \`${mcpfsMountDir}/t3/tools/<tool_name> [args...]\``;
+    return (
+      orchestration +
+      "\n\n" +
+      piMcpConfig.PULL_REQUEST_LINKING_INSTRUCTIONS +
+      (env(piMcpConfig.BROWSER_TOOLS_ENV) === "1" ? "\n\n" + piMcpConfig.BROWSER_INSTRUCTIONS : "") +
+      mcpfsHint
+    );
+  };
+
+  const applyInstructions = (
+    event: {
+      systemPrompt: string;
+      systemPromptOptions?: { sections?: unknown; forceSystemPrompt?: unknown };
+    },
+    instructions: string,
+  ) => {
+    const sections = event.systemPromptOptions?.sections;
+    if (
+      sections &&
+      typeof sections === "object" &&
+      event.systemPromptOptions?.forceSystemPrompt === undefined
+    ) {
+      // A full prompt override bypasses Pi's later section rendering.
+      (sections as Record<string, string>).t3_code_orchestration = instructions;
+      return undefined;
+    }
+    return { systemPrompt: event.systemPrompt + "\n\n" + instructions };
+  };
+
+  if (env(piMcpConfig.MCP_MODE_ENV) === "mcpfs") {
+    let mountDir: string | undefined;
+    let mountProc: NodeChildProcess.ChildProcess | undefined;
+
+    const unmountMcpfs = async () => {
+      const dir = mountDir;
+      const proc = mountProc;
+      mountDir = undefined;
+      mountProc = undefined;
+      if (dir !== undefined) {
+        await new Promise<void>((resolve) => {
+          const umount = NodeChildProcess.spawn("fusermount3", ["-uz", dir], { stdio: "ignore" });
+          umount.on("exit", () => resolve());
+          umount.on("error", () => resolve());
+        });
+      }
+      if (proc !== undefined && proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill("SIGTERM");
+        } catch {
+          // Process may have exited between the check and kill.
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            if (proc.exitCode === null && proc.signalCode === null) {
+              try {
+                proc.kill("SIGKILL");
+              } catch {
+                // Ignore if already exited.
+              }
+            }
+            resolve();
+          }, 2_000);
+          proc.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      if (dir !== undefined) {
+        await NodeFSP.rmdir(dir).catch(() => undefined);
+      }
+    };
+
+    const ensureMcpfsMounted = async (ctx: ExtensionContext) => {
+      if (mountDir !== undefined) return;
+      const bin = await resolveMcpfsBin();
+      if (bin === undefined) {
+        ctx.ui.notify(
+          "t3-code mcpfs unavailable: mcpfs-fusefs binary not found (set MCPFS_FUSE_BIN).",
+          "warning",
+        );
+        return;
+      }
+      const root =
+        env(piMcpConfig.MCPFS_ROOT_ENV) ??
+        NodePath.join(NodeOS.homedir(), ".local", "share", "omnicli", "mcpfs");
+      const sessionId = ctx.sessionManager?.getSessionId?.() ?? String(process.pid);
+      const safeId = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 48) || String(process.pid);
+      const dir = NodePath.join(root, `t3-${safeId}-${process.pid}`);
+      await NodeFSP.mkdir(dir, { recursive: true });
+      let proc: NodeChildProcess.ChildProcess;
+      try {
+        proc = NodeChildProcess.spawn(
+          bin,
+          ["mount", dir, "--server", "t3", endpoint, "--bearer-token-env", piMcpConfig.TOKEN_ENV],
+          {
+            env: { ...process.env, [piMcpConfig.TOKEN_ENV]: token },
+            stdio: "ignore",
+          },
+        );
+      } catch {
+        await NodeFSP.rmdir(dir).catch(() => undefined);
+        ctx.ui.notify(`t3-code mcpfs failed to spawn ${bin}.`, "warning");
+        return;
+      }
+      let procSettled = false;
+      proc.once("error", () => {
+        procSettled = true;
+      });
+      proc.once("exit", () => {
+        procSettled = true;
+      });
+      mountProc = proc;
+      mountDir = dir;
+      const searchPath = NodePath.join(dir, "search");
+      let ready = false;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (
+          procSettled ||
+          proc.exitCode !== null ||
+          proc.signalCode !== null ||
+          mountProc !== proc
+        )
+          break;
+        const exists = await NodeFSP.access(searchPath).then(
+          () => true,
+          () => false,
+        );
+        if (exists) {
+          ready = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      if (!ready && mountProc === proc) {
+        await unmountMcpfs();
+        ctx.ui.notify(`t3-code mcpfs failed to mount at ${dir}.`, "warning");
+      }
+    };
+
+    pi.on("session_start", async (_event, ctx) => {
+      await ensureMcpfsMounted(ctx);
+    });
+    pi.on("session_shutdown", async () => {
+      await unmountMcpfs();
+    });
+    // Keep guidance in the system prompt so leading slash commands still expand.
+    pi.on("before_agent_start", (event) =>
+      mountDir === undefined ? undefined : applyInstructions(event, buildInstructions(mountDir)),
+    );
+    return;
+  }
+
   // Tool exposure arrived with registerMcpServer in Pi 0.99. Keep the HTTP
   // bridge as the credential owner: mcp.json overrides native registrations.
   const supportsExposure = "registerMcpServer" in pi && typeof pi.registerMcpServer === "function";
@@ -840,24 +1014,6 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
-    const orchestration = pi.getActiveTools().includes("subagent")
-      ? piMcpConfig.ORCHESTRATION_INSTRUCTIONS
-      : piMcpConfig.DELEGATE_ONLY_INSTRUCTIONS;
-    const instructions =
-      orchestration +
-      "\n\n" +
-      piMcpConfig.PULL_REQUEST_LINKING_INSTRUCTIONS +
-      (env(piMcpConfig.BROWSER_TOOLS_ENV) === "1" ? "\n\n" + piMcpConfig.BROWSER_INSTRUCTIONS : "");
-    const sections = event.systemPromptOptions?.sections;
-    if (
-      sections &&
-      typeof sections === "object" &&
-      event.systemPromptOptions?.forceSystemPrompt === undefined
-    ) {
-      // A full prompt override bypasses Pi's later section rendering.
-      sections.t3_code_orchestration = instructions;
-      return undefined;
-    }
-    return { systemPrompt: event.systemPrompt + "\n\n" + instructions };
+    return applyInstructions(event, buildInstructions());
   });
 }

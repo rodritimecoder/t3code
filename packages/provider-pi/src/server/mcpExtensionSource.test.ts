@@ -1032,3 +1032,187 @@ describe("Pi skill references", () => {
     }
   });
 });
+
+describe("Pi MCP mcpfs mode", () => {
+  const loadMcpfs = async (options: {
+    readonly env?: Record<string, string | undefined>;
+    readonly accessible?: ReadonlyArray<string>;
+    readonly mountReady?: boolean;
+    readonly spawnError?: boolean;
+  }) => {
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    const tools: unknown[] = [];
+    const servers: unknown[] = [];
+    const notifications: Array<[string, string]> = [];
+    const spawns: Array<{ command: string; args: ReadonlyArray<string>; env?: NodeJS.ProcessEnv }> =
+      [];
+    const killed: string[] = [];
+    const removed: string[] = [];
+    const created: string[] = [];
+    const checkedAccess: Array<[string, number | undefined]> = [];
+    let mountedSearch = false;
+
+    const makeProc = (command: string) => {
+      const listeners = new Map<string, Array<() => void>>();
+      const proc = {
+        exitCode: null as number | null,
+        signalCode: null as string | null,
+        once: (event: string, listener: () => void) => {
+          const list = listeners.get(event) ?? [];
+          list.push(listener);
+          listeners.set(event, list);
+          if (event === "exit" && command === "fusermount3") {
+            queueMicrotask(() => {
+              proc.exitCode = 0;
+              listener();
+            });
+          } else if (event === "error" && options.spawnError && command !== "fusermount3") {
+            queueMicrotask(() => listener());
+          }
+        },
+        on: (event: string, listener: () => void) => proc.once(event, listener),
+        kill: (signal: string) => {
+          killed.push(signal);
+          proc.signalCode = signal;
+          for (const listener of listeners.get("exit") ?? []) queueMicrotask(listener);
+        },
+      };
+      return proc;
+    };
+
+    const accessible = new Set(options.accessible ?? []);
+    const ctx = {
+      sessionManager: { getSessionId: () => "sess:1" },
+      ui: {
+        notify: (message: string, level: string) => {
+          notifications.push([message, level]);
+        },
+      },
+    };
+
+    await mcpExtensionScript.runInNewContext({
+      process: {
+        pid: 4242,
+        env: {
+          T3_MCP_URL: "http://fixture.invalid/mcp",
+          T3_MCP_BEARER_TOKEN: "fixture-token",
+          T3_PI_MCP_MODE: "mcpfs",
+          OMNICLI_MCPFS_ROOT: "/tmp/mcpfs-test",
+          ...options.env,
+        },
+      },
+      setTimeout,
+      clearTimeout,
+      NodeOS: { homedir: () => "/home/fixture" },
+      NodePath,
+      NodeFSP: {
+        constants: { X_OK: 1 },
+        access: async (path: string, mode?: number) => {
+          checkedAccess.push([path, mode]);
+          if (path.endsWith("/search") && mountedSearch) return;
+          if (accessible.has(path)) return;
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        },
+        mkdir: async (path: string) => {
+          created.push(path);
+        },
+        rmdir: async (path: string) => {
+          removed.push(path);
+        },
+      },
+      NodeChildProcess: {
+        spawn: (command: string, args: ReadonlyArray<string>, opts?: { env?: NodeJS.ProcessEnv }) => {
+          spawns.push({ command, args, ...(opts?.env === undefined ? {} : { env: opts.env }) });
+          if (command !== "fusermount3" && options.mountReady !== false && !options.spawnError) {
+            mountedSearch = true;
+          }
+          return makeProc(command);
+        },
+      },
+      pi: {
+        on: (name: string, handler: (...args: unknown[]) => unknown) => handlers.set(name, handler),
+        registerCommand: () => {},
+        registerTool: (tool: unknown) => tools.push(tool),
+        registerMcpServer: (server: unknown) => servers.push(server),
+        getActiveTools: () => ["read"],
+      },
+    });
+
+    return {
+      handlers,
+      tools,
+      servers,
+      notifications,
+      spawns,
+      killed,
+      removed,
+      created,
+      checkedAccess,
+      ctx,
+    };
+  };
+
+  it("mounts without registering MCP tools, injects exact hint paths, and unmounts on reload/shutdown", async () => {
+    const bin = "/opt/bin/mcpfs-fusefs";
+    const env = await loadMcpfs({ env: { MCPFS_FUSE_BIN: bin }, accessible: [bin] });
+    await env.handlers.get("session_start")!({}, env.ctx);
+
+    assert.equal(env.tools.length, 0);
+    assert.equal(env.servers.length, 0);
+    assert.deepEqual(env.notifications, []);
+    assert.deepEqual(env.checkedAccess[0], [bin, 1]);
+    const mountDir = "/tmp/mcpfs-test/t3-sess_1-4242";
+    assert.deepEqual(env.created, [mountDir]);
+    assert.equal(env.spawns[0]?.command, bin);
+    assert.deepEqual(env.spawns[0]?.args, [
+      "mount",
+      mountDir,
+      "--server",
+      "t3",
+      "http://fixture.invalid/mcp",
+      "--bearer-token-env",
+      "T3_MCP_BEARER_TOKEN",
+    ]);
+    assert.equal(env.spawns[0]?.env?.T3_MCP_BEARER_TOKEN, "fixture-token");
+
+    const started = (await env.handlers.get("before_agent_start")!(
+      { systemPrompt: "base" },
+      env.ctx,
+    )) as { systemPrompt: string };
+    assert.include(started.systemPrompt, `${mountDir}/search --tools "<query>"`);
+    assert.include(started.systemPrompt, `${mountDir}/t3/tools/<tool_name> [args...]`);
+
+    await env.handlers.get("session_shutdown")!({ reason: "reload" }, env.ctx);
+    assert.equal(env.spawns[1]?.command, "fusermount3");
+    assert.deepEqual(env.spawns[1]?.args, ["-uz", mountDir]);
+    assert.deepEqual(env.killed, ["SIGTERM"]);
+    assert.deepEqual(env.removed, [mountDir]);
+  });
+
+  it("warns and does not fall back when explicit MCPFS_FUSE_BIN is missing", async () => {
+    const fallback = "/home/fixture/src/mcpfs/target/release/mcpfs-fusefs";
+    const missing = "/nonexistent/mcpfs-fusefs";
+    const env = await loadMcpfs({ env: { MCPFS_FUSE_BIN: missing }, accessible: [fallback] });
+    await env.handlers.get("session_start")!({}, env.ctx);
+
+    assert.equal(env.tools.length, 0);
+    assert.equal(env.spawns.length, 0);
+    assert.deepEqual(env.checkedAccess, [[missing, 1]]);
+    assert.equal(env.notifications.length, 1);
+    assert.equal(env.notifications[0]?.[1], "warning");
+    assert.include(env.notifications[0]?.[0] ?? "", "mcpfs-fusefs");
+    assert.isUndefined(
+      await env.handlers.get("before_agent_start")!({ systemPrompt: "base" }, env.ctx),
+    );
+  });
+
+  it("leaves default mode unchanged when T3_PI_MCP_MODE is unset", async () => {
+    const bridge = await loadMcpBridge();
+    const result = await bridge.handlers.get("before_agent_start")!(
+      { systemPrompt: "base" },
+      { ui: { notify: assert.fail } },
+    );
+    assert.isAbove(bridge.tools.length, 0);
+    assert.notInclude(result?.systemPrompt ?? "", "## T3 Code MCP (mcpfs)");
+  });
+});
